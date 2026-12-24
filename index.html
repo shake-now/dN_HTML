@@ -1,0 +1,314 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>DualNull Offline Ride UI</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 0; padding: 16px; max-width: 820px; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; align-items: center; }
+    input, select, button { padding: 8px 10px; font-size: 14px; }
+    #map { height: 320px; border: 1px solid #ccc; margin-bottom: 12px; }
+    .card { border: 1px solid #ddd; padding: 12px; border-radius: 8px; margin-bottom: 12px; }
+    .mono { font-family: ui-monospace, monospace; word-break: break-all; }
+    .badge { padding: 3px 8px; border-radius: 12px; font-size: 12px; background: #eee; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { border-bottom: 1px solid #eee; padding: 6px; text-align: left; }
+  </style>
+</head>
+<body>
+  <h2>DualNull Ride Console <span id="netStatus" class="badge">checking...</span></h2>
+
+  <div class="card">
+    <h3>1. Authenticate (Needs Internet)</h3>
+    <div class="row">
+      <input id="apiBase" value="" size="34" placeholder="https://....ngrok-free.dev" />
+      <input id="phone" placeholder="10-digit phone" maxlength="10" />
+      <button id="btnOtpStart">Send OTP</button>
+      <button id="btnCheckAuth">Check Token</button>
+      <span id="authBadge" class="badge">not checked</span>
+    </div>
+    <div class="row">
+      <input id="otp" placeholder="Enter SMS OTP" maxlength="8" />
+      <input id="email" placeholder="Alert email (optional)" size="24" />
+      <button id="btnOtpVerify">Verify & Link</button>
+    </div>
+    <div class="row">
+      <label style="font-size:12px;">Offline HMAC key:</label>
+      <input id="userKey" class="mono" size="20" placeholder="Auto-filled after verify / check" />
+    </div>
+  </div>
+
+  <div class="card">
+    <h3>2. Map & Offline DTMF Dialer</h3>
+    <div class="row">
+      <button id="modePickup" type="button">Click sets: Pickup</button>
+      <button id="modeDrop" type="button">Click sets: Drop</button>
+      <select id="vehicleType">
+        <option value="1">1 - Bike</option>
+        <option value="2" selected>2 - Auto</option>
+        <option value="3">3 - Cab / Sedan</option>
+        <option value="4">4 - SUV+</option>
+      </select>
+      <input id="exotelNumber" value="08047290558" placeholder="Exotel IVR number" />
+      <input id="searchTimeout" type="number" value="10" style="width:76px" title="Busy lock seconds" />
+    </div>
+    <div id="map"></div>
+    <div class="mono" id="coordsText"></div>
+    <div class="row" style="margin-top:10px">
+      <button id="btnEncodeBook">Encode Book (29-digit)</button>
+      <a id="dialBook" href="#"><button id="btnDialBook" disabled>Call to Book</button></a>
+      <button id="btnEncodeCancel">Encode Cancel (7-digit)</button>
+      <a id="dialCancel" href="#"><button id="btnDialCancel" disabled>Call to Cancel</button></a>
+    </div>
+    <div id="busyTimer" style="color:#b45309;font-weight:600;"></div>
+    <div class="mono" id="dtmfOut"></div>
+  </div>
+
+  <div class="card">
+    <h3>3. Ride History & Status (Live API Fetch when Online)</h3>
+    <button id="btnSync">Sync Now</button>
+    <div id="ridesMsg" style="font-size:13px;color:#555;margin:6px 0;"></div>
+    <table>
+      <thead>
+        <tr><th>ID</th><th>Date</th><th>Status</th><th>Vehicle</th><th>Fare</th><th>Pickup</th><th>Drop</th><th>Booking</th></tr>
+      </thead>
+      <tbody id="ridesBody"></tbody>
+    </table>
+  </div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const store = {
+      get: (k, d = "") => localStorage.getItem("dn_" + k) ?? d,
+      set: (k, v) => localStorage.setItem("dn_" + k, v),
+    };
+
+    const defaultApiBase = window.location.origin.startsWith("http")
+      ? window.location.origin
+      : "http://localhost:3000";
+
+    function getApiBase() {
+      const raw = ($("apiBase").value || defaultApiBase).trim().replace(/\/+$/, "");
+      store.set("apiBase", raw);
+      return raw;
+    }
+
+    function apiHeaders(extra = {}) {
+      return {
+        "ngrok-skip-browser-warning": "true",
+        ...extra,
+      };
+    }
+
+    let pickMode = "pickup";
+    let pickup = [12.9775, 77.5725];
+    let drop = [13.1985, 77.7066];
+    let authId = "";
+
+    const map = L.map("map").setView(pickup, 11);
+    L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19 }).addTo(map);
+    const mPick = L.marker(pickup, { draggable: true }).addTo(map).bindPopup("Pickup");
+    const mDrop = L.marker(drop, { draggable: true }).addTo(map).bindPopup("Drop");
+
+    function refreshCoords() {
+      mPick.setLatLng(pickup);
+      mDrop.setLatLng(drop);
+      $("coordsText").textContent =
+        `Pickup: ${pickup[0].toFixed(5)}, ${pickup[1].toFixed(5)} | Drop: ${drop[0].toFixed(5)}, ${drop[1].toFixed(5)}`;
+    }
+    map.on("click", (e) => {
+      const pt = [e.latlng.lat, e.latlng.lng];
+      if (pickMode === "pickup") pickup = pt; else drop = pt;
+      refreshCoords();
+    });
+    mPick.on("dragend", () => { const ll = mPick.getLatLng(); pickup = [ll.lat, ll.lng]; refreshCoords(); });
+    mDrop.on("dragend", () => { const ll = mDrop.getLatLng(); drop = [ll.lat, ll.lng]; refreshCoords(); });
+    $("modePickup").onclick = () => (pickMode = "pickup");
+    $("modeDrop").onclick = () => (pickMode = "drop");
+
+    async function hmac6(key, msg) {
+      const enc = new TextEncoder();
+      const cryptoKey = await crypto.subtle.importKey(
+        "raw", enc.encode(key), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]
+      );
+      const sig = new Uint8Array(await crypto.subtle.sign("HMAC", cryptoKey, enc.encode(msg)));
+      const val = ((sig[0] << 24) | (sig[1] << 16) | (sig[2] << 8) | sig[3]) >>> 0;
+      return String(val % 1000000).padStart(6, "0");
+    }
+
+    function setBusyUntil(ts) { store.set("busy_until", String(ts)); tickBusy(); }
+    function tickBusy() {
+      const until = Number(store.get("busy_until", "0"));
+      const rem = Math.max(0, Math.ceil((until - Date.now()) / 1000));
+      $("btnDialBook").disabled = rem > 0 || !$("dialBook").dataset.ready;
+      $("busyTimer").textContent = rem > 0 ? `Search active: Book locked for ${rem}s (Cancel still enabled)` : "";
+    }
+    setInterval(tickBusy, 1000);
+
+    $("btnEncodeBook").onclick = async () => {
+      const key = $("userKey").value.trim();
+      if (!key) return alert("Authenticate first to get your HMAC key.");
+      const pl = Math.round((pickup[0] - 6.0) / 31.0 * 999999);
+      const pg = Math.round((pickup[1] - 68.0) / 30.0 * 999999);
+      const dl = Math.round((drop[0] - 6.0) / 31.0 * 99999);
+      const dg = Math.round((drop[1] - 68.0) / 30.0 * 99999);
+      const typ = $("vehicleType").value;
+      const body = String(pl).padStart(6, "0") + String(pg).padStart(6, "0") +
+                   String(dl).padStart(5, "0") + String(dg).padStart(5, "0") + typ;
+      const dtmf = body + await hmac6(key, body);
+      $("dtmfOut").textContent = "Book DTMF: " + dtmf;
+      $("dialBook").href = `tel:${$("exotelNumber").value.trim()},${dtmf}`;
+      $("dialBook").dataset.ready = "1";
+      tickBusy();
+    };
+    $("btnDialBook").onclick = () => setBusyUntil(Date.now() + Number($("searchTimeout").value || 10) * 1000);
+
+    $("btnEncodeCancel").onclick = async () => {
+      const key = $("userKey").value.trim();
+      if (!key) return alert("Authenticate first to get your HMAC key.");
+      const dtmf = "0" + await hmac6(key, "0");
+      $("dtmfOut").textContent = "Cancel DTMF: " + dtmf;
+      $("dialCancel").href = `tel:${$("exotelNumber").value.trim()},${dtmf}`;
+      $("btnDialCancel").disabled = false;
+    };
+
+    function formatDate(v) {
+      if (!v) return "-";
+      const n = Number(v);
+      const d = Number.isFinite(n) && n > 0 ? new Date(n < 1e12 ? n * 1000 : n) : new Date(v);
+      return Number.isNaN(d.getTime()) ? String(v) : d.toLocaleString();
+    }
+
+    function renderRides(rides) {
+      $("ridesBody").innerHTML = rides.map(r => `
+        <tr>
+          <td>${r.id ?? "-"}</td>
+          <td>${formatDate(r.created)}</td>
+          <td>${r.status ?? "-"}</td>
+          <td>${r.vehicle ?? "-"}</td>
+          <td>${r.fare ?? "-"}</td>
+          <td class="mono">${r.pickup ?? "-"}</td>
+          <td class="mono">${r.drop ?? "-"}</td>
+          <td>${r.booking_id ?? "-"}</td>
+        </tr>`).join("");
+    }
+
+    async function syncRides() {
+      const phone = $("phone").value.trim();
+      if (!navigator.onLine) {
+        $("ridesBody").innerHTML = "";
+        $("ridesMsg").textContent = "Offline: connect to internet to fetch live ride history.";
+        return;
+      }
+      if (phone.length !== 10) {
+        $("ridesMsg").textContent = "Enter a 10-digit phone number to fetch live rides.";
+        return;
+      }
+      $("ridesMsg").textContent = "Fetching live ride history...";
+      try {
+        const res = await fetch(`${getApiBase()}/api/rides?phone=${phone}`, {
+          headers: apiHeaders(),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          $("ridesBody").innerHTML = "";
+          $("ridesMsg").textContent = data.error || `Error ${res.status}`;
+          return;
+        }
+        const rides = data.rides || [];
+        renderRides(rides);
+        $("ridesMsg").textContent = rides.length ? `Live from API (${rides.length} rides)` : "No rides returned by API.";
+      } catch (err) {
+        $("ridesMsg").textContent = "Failed to reach server: " + err.message;
+      }
+    }
+
+    async function checkAuth() {
+      const phone = $("phone").value.trim();
+      if (!navigator.onLine || phone.length !== 10) return;
+      try {
+        const res = await fetch(`${getApiBase()}/api/auth/status?phone=${phone}`, {
+          headers: apiHeaders(),
+        });
+        const data = await res.json();
+        if (data.key) {
+          $("userKey").value = data.key;
+          store.set("userKey", data.key);
+          store.set("phone", phone);
+        }
+        $("authBadge").textContent = data.valid
+          ? "linked & valid"
+          : (data.linked ? (data.reason || "check failed") : "re-login needed");
+      } catch (err) {
+        console.error("checkAuth failed:", err);
+        $("authBadge").textContent = err.message || "server unreachable";
+      }
+    }
+
+    function updateNet() {
+      $("netStatus").textContent = navigator.onLine ? "ONLINE" : "OFFLINE";
+      if (navigator.onLine) { syncRides(); checkAuth(); }
+      else { syncRides(); }
+    }
+    window.addEventListener("online", updateNet);
+    window.addEventListener("offline", updateNet);
+
+    $("btnOtpStart").onclick = async () => {
+      const phone = $("phone").value.trim();
+      store.set("phone", phone);
+      store.set("exotelNumber", $("exotelNumber").value.trim());
+      try {
+        const res = await fetch(`${getApiBase()}/api/auth/otp/start`, {
+          method: "POST",
+          headers: apiHeaders({ "Content-Type": "application/json" }),
+          body: JSON.stringify({ phone }),
+        });
+        const data = await res.json();
+        authId = data.authId || "";
+        alert(data.sent ? "OTP sent! Enter it below." : JSON.stringify(data));
+      } catch (err) {
+        alert("Request failed: " + err.message);
+      }
+    };
+
+    $("btnOtpVerify").onclick = async () => {
+      const phone = $("phone").value.trim();
+      try {
+        const res = await fetch(`${getApiBase()}/api/auth/otp/verify`, {
+          method: "POST",
+          headers: apiHeaders({ "Content-Type": "application/json" }),
+          body: JSON.stringify({
+            phone,
+            otp: $("otp").value.trim(),
+            authId,
+            email: $("email").value.trim() || undefined,
+          }),
+        });
+        const data = await res.json();
+        if (data.key) {
+          $("userKey").value = data.key;
+          store.set("userKey", data.key);
+          store.set("phone", phone);
+          $("authBadge").textContent = "linked & valid";
+          syncRides();
+        } else {
+          alert(JSON.stringify(data));
+        }
+      } catch (err) {
+        alert("Request failed: " + err.message);
+      }
+    };
+
+    $("btnCheckAuth").onclick = checkAuth;
+    $("btnSync").onclick = syncRides;
+
+    $("apiBase").value = store.get("apiBase", defaultApiBase);
+    ["phone", "userKey", "exotelNumber"].forEach(k => { if (store.get(k)) $(k).value = store.get(k); });
+    refreshCoords();
+    updateNet();
+  </script>
+</body>
+</html>
