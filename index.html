@@ -57,9 +57,9 @@
     <div id="map"></div>
     <div class="mono" id="coordsText"></div>
     <div class="row" style="margin-top:10px">
-      <button id="btnEncodeBook">Encode Book (29-digit)</button>
+      <button id="btnEncodeBook">Encode Book (29-digit + #)</button>
       <a id="dialBook" href="#"><button id="btnDialBook" disabled>Call to Book</button></a>
-      <button id="btnEncodeCancel">Encode Cancel (7-digit)</button>
+      <button id="btnEncodeCancel">Encode Cancel (7-digit + #)</button>
       <a id="dialCancel" href="#"><button id="btnDialCancel" disabled>Call to Cancel</button></a>
     </div>
     <div id="busyTimer" style="color:#b45309;font-weight:600;"></div>
@@ -158,9 +158,9 @@
       const typ = $("vehicleType").value;
       const body = String(pl).padStart(6, "0") + String(pg).padStart(6, "0") +
                    String(dl).padStart(5, "0") + String(dg).padStart(5, "0") + typ;
-      const dtmf = body + await hmac6(key, body);
+      const dtmf = body + await hmac6(key, body) + "#";
       $("dtmfOut").textContent = "Book DTMF: " + dtmf;
-      $("dialBook").href = `tel:${$("exotelNumber").value.trim()},${dtmf}`;
+      $("dialBook").href = `tel:${$("exotelNumber").value.trim()},${encodeURIComponent(dtmf)}`;
       $("dialBook").dataset.ready = "1";
       tickBusy();
     };
@@ -169,9 +169,9 @@
     $("btnEncodeCancel").onclick = async () => {
       const key = $("userKey").value.trim();
       if (!key) return alert("Authenticate first to get your HMAC key.");
-      const dtmf = "0" + await hmac6(key, "0");
+      const dtmf = "0" + await hmac6(key, "0") + "#";
       $("dtmfOut").textContent = "Cancel DTMF: " + dtmf;
-      $("dialCancel").href = `tel:${$("exotelNumber").value.trim()},${dtmf}`;
+      $("dialCancel").href = `tel:${$("exotelNumber").value.trim()},${encodeURIComponent(dtmf)}`;
       $("btnDialCancel").disabled = false;
     };
 
